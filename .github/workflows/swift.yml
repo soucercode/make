@@ -1,22 +1,79 @@
-# This workflow will build a Swift project
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-swift
-
-name: Swift
+name: Build Dylib (Theos)
 
 on:
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
   build:
-
-    runs-on: macos-latest
-
+    runs-on: macos-15
     steps:
-    - uses: actions/checkout@v4
-    - name: Build
-      run: swift build -v
-    - name: Run tests
-      run: swift test -v
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Theos & iPhoneOS 14.5 SDK
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+        run: |
+          brew install ldid dpkg xz
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          curl -fsSL https://github.com/theos/sdks/archive/refs/heads/master.tar.gz -o /tmp/sdks.tar.gz
+          mkdir -p /tmp/sdks "$HOME/theos/sdks"
+          tar -xzf /tmp/sdks.tar.gz -C /tmp/sdks --strip-components=1
+          cp -r /tmp/sdks/iPhoneOS14.5.sdk "$HOME/theos/sdks/"
+          rm -rf /tmp/sdks /tmp/sdks.tar.gz
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Build Tweak (.dylib & .deb)
+        run: |
+          if [ -f "dylib/Makefile" ]; then
+            WORKDIR="dylib"
+          elif [ -f "Makefile" ]; then
+            WORKDIR="."
+          else
+            MK="$(find . -maxdepth 3 -name Makefile -not -path './.theos/*' | head -n 1)"
+            if [ -z "$MK" ]; then
+              echo "Error: Makefile not found in repository!"
+              exit 1
+            fi
+            WORKDIR="$(dirname "$MK")"
+          fi
+          echo "Building inside: $WORKDIR"
+          cd "$WORKDIR"
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          mono = Path("Helper/Monostring.h")
+          if mono.exists():
+              t = mono.read_text(encoding="utf-8", errors="ignore")
+              if "->template toCPPlist(" in t:
+                  mono.write_text(t.replace("->template toCPPlist(", "->toCPPlist("), encoding="utf-8")
+          dobby = Path("Other/dobby_defines.h")
+          if dobby.exists():
+              t = dobby.read_text(encoding="utf-8", errors="ignore")
+              old = '#ifdef __cplusplus\nextern "C" {\n#endif\n\n#include <stdbool.h>\n#include <stdint.h>'
+              new = '#include <stdbool.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern "C" {\n#endif'
+              if old in t:
+                  dobby.write_text(t.replace(old, new, 1), encoding="utf-8")
+          PY
+
+          EXTRA_LD=""
+          if clang -Wl,-ld_classic -x c - -o /dev/null <<<'int main(){return 0;}' 2>/dev/null; then
+            EXTRA_LD="-Wl,-ld_classic"
+          fi
+          make clean
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless ADDITIONAL_LDFLAGS="$EXTRA_LD"
+
+          OUT_DIR="$GITHUB_WORKSPACE/dylib-output"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          find .theos/obj -name "*.dylib" -exec cp -f {} "$OUT_DIR/" \;
+          cp -f packages/*.deb "$OUT_DIR/" 2>/dev/null || true
+          ls -la "$OUT_DIR"
+
+      - name: Upload Dylib & Package Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHOPDHP-dylib
+          path: dylib-output/
